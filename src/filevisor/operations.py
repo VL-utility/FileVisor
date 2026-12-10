@@ -213,6 +213,30 @@ class ArtifactPublicationExecutor:
             self._logical_time = 0
             self._save_checkpoint()
             return
+        # A process may die after creating and fsyncing the empty journal
+        # pair but before the initial checkpoint is atomically published. That
+        # state is safely recoverable only when both files verify and contain
+        # no records; any non-empty prefix without a checkpoint is ambiguous.
+        if present[0] and present[1] and not present[2]:
+            with JournalReader(self.data_path, self.index_path) as reader:
+                if reader.verify() != 0:
+                    raise OperationLedgerError(
+                        "non-empty artifact publication journal has no checkpoint"
+                    )
+            checkpoint = JournalCheckpoint.create(
+                self.data_path.stat().st_size,
+                self.index_path.stat().st_size,
+                0,
+                0,
+                b"\\x00" * 32,
+            )
+            self.journal = JournalWriter.resume(
+                self.data_path, self.index_path, checkpoint
+            )
+            self.ledger = OperationLedger(self.journal, self.artifacts)
+            self._logical_time = 0
+            self._save_checkpoint()
+            return
         if not all(present):
             raise OperationLedgerError(
                 "artifact publication journal, index and checkpoint must exist together"
@@ -389,6 +413,14 @@ class ArtifactPublicationExecutor:
             if state.status in ("committed", "published"):
                 result_bytes = self.ledger.read_committed_result(state.operation_id)
                 result = self._decode_result(result_bytes)
+                if state.status == "committed":
+                    # Finish a result publication interrupted after commit but
+                    # before the publication frontier was checkpointed.
+                    self.ledger.publish(
+                        state.operation_id,
+                        logical_time=self._next_logical_time(),
+                    )
+                    self._save_checkpoint()
                 receipt = ArtifactPublicationReceipt(
                     operation_id,
                     intent_digest,
@@ -406,6 +438,11 @@ class ArtifactPublicationExecutor:
             self.ledger.commit(
                 state.operation_id,
                 canonical_json(result),
+                logical_time=self._next_logical_time(),
+            )
+            self._save_checkpoint()
+            self.ledger.publish(
+                state.operation_id,
                 logical_time=self._next_logical_time(),
             )
             self._save_checkpoint()
@@ -439,6 +476,10 @@ class ArtifactPublicationExecutor:
 
     def verify_receipt(self, receipt: Any) -> bool:
         """Verify a receipt against the recovered operation binding and retained object."""
+        with self._lock:
+            return self._verify_receipt_locked(receipt)
+
+    def _verify_receipt_locked(self, receipt: Any) -> bool:
         try:
             operation_id = receipt.operation_id
             intent_digest = receipt.intent_digest
