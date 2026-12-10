@@ -40,12 +40,6 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
 
         root = Path({str(root)!r})
         store = ArtifactStore(Path({str(store_root)!r}))
-        artifact_bytes = {b"immutable remote-backed object".hex()!r}
-        import bytes_from_hex
-        """
-    ).replace(
-        "        import bytes_from_hex",
-        f"""
         artifact = store.put(bytes.fromhex({b"immutable remote-backed object".hex()!r}))
         operation_id = {operation_id!r}
         payload = {{"artifact": artifact.to_dict()}}
