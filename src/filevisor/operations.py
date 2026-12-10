@@ -6,11 +6,17 @@ republished without re-entering the interpreter that produced it.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import re
-from typing import Any, Mapping
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Mapping
 from .artifacts import ArtifactRef, ArtifactStore
-from .contracts import digest
-from .journal import JournalReader, JournalWriter
+from .contracts import canonical_json, digest
+from .journal import JournalCheckpoint, JournalReader, JournalWriter
 
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _PREPARED = "operation.prepared"
@@ -145,4 +151,351 @@ class OperationLedger:
                 ledger._states[op_id]=OperationState(op_id,state.descriptor_digest,state.descriptor,"published",state.result)
         return ledger
 
-__all__=["OperationLedgerError","OperationResultUnavailable","OperationState","OperationLedger","operation_identity"]
+
+@dataclass(frozen=True)
+class ArtifactPublicationReceipt:
+    """Structural durable-effect receipt for one immutable FileVisor artifact publication."""
+
+    operation_id: str
+    intent_digest: str
+    effect_receipt_digest: str
+    result: dict[str, Any]
+    executed_now: bool
+
+
+class ArtifactPublicationExecutor:
+    """Durably bind caller operations to verified content-addressed artifacts.
+
+    The resource effect is the committed publication mapping from one outer
+    operation ID to an immutable ArtifactRef. The artifact itself is already
+    present in ArtifactStore; content addressing makes its re-assertion
+    idempotent. The operation journal durably records the caller binding and
+    result receipt, while the artifact bytes remain outside the journal.
+
+    One process must own this writer. ArtifactStore enforces quotas and thread
+    serialization locally, but does not provide a multi-process lock or
+    distributed quota authority.
+    """
+
+    _NAMESPACE = "filevisor.vl-artifact-publication.v1"
+    _DESCRIPTOR_SCHEMA = "filevisor.artifact-publication-descriptor.v1"
+    _RESULT_SCHEMA = "filevisor.artifact-publication-result.v1"
+    _RECEIPT_DOMAIN = "filevisor.artifact-publication-receipt.v1"
+
+    def __init__(
+        self,
+        root: str | Path,
+        artifacts: ArtifactStore,
+        *,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        if not isinstance(artifacts, ArtifactStore):
+            raise TypeError("artifacts must be an ArtifactStore")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock must be callable")
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.artifacts = artifacts
+        self._clock = time.time_ns if clock is None else clock
+        self._lock = threading.RLock()
+        self.data_path = self.root / "artifact-effects.fvjr"
+        self.index_path = self.root / "artifact-effects.fvji"
+        self.checkpoint_path = self.root / "artifact-effects.checkpoint.json"
+
+        present = (
+            self.data_path.exists(),
+            self.index_path.exists(),
+            self.checkpoint_path.exists(),
+        )
+        if not any(present):
+            self.journal = JournalWriter(self.data_path, self.index_path)
+            self.ledger = OperationLedger(self.journal, self.artifacts)
+            self._logical_time = 0
+            self._save_checkpoint()
+            return
+        if not all(present):
+            raise OperationLedgerError(
+                "artifact publication journal, index and checkpoint must exist together"
+            )
+
+        try:
+            raw_checkpoint = self.checkpoint_path.read_bytes()
+            checkpoint_value = json.loads(raw_checkpoint.decode("utf-8"))
+            if canonical_json(checkpoint_value) != raw_checkpoint:
+                raise OperationLedgerError("artifact publication checkpoint is not canonical JSON")
+            checkpoint = JournalCheckpoint.from_dict(checkpoint_value)
+            self.journal = JournalWriter.resume(
+                self.data_path, self.index_path, checkpoint
+            )
+            with JournalReader(self.data_path, self.index_path) as reader:
+                reader.verify()
+                frames = list(reader.frames())
+                self.ledger = OperationLedger.recover(
+                    reader, self.journal, self.artifacts
+                )
+            self._logical_time = 0 if not frames else frames[-1].logical_time
+            # Re-persist the exact verified recovery frontier.
+            self._save_checkpoint()
+        except Exception:
+            journal = getattr(self, "journal", None)
+            if journal is not None:
+                journal.close()
+            raise
+
+    @staticmethod
+    def _internal_operation_id(operation_id: str) -> str:
+        key = digest(
+            "filevisor.vl-operation-key.v1",
+            {"operation_id": operation_id},
+        )
+        return operation_identity(ArtifactPublicationExecutor._NAMESPACE, key)
+
+    def _next_logical_time(self) -> int:
+        value = self._clock()
+        if type(value) is not int or value < 0:
+            raise OperationLedgerError("artifact publication clock must return a non-negative integer")
+        self._logical_time = max(self._logical_time + 1, value)
+        if self._logical_time > (1 << 64) - 1:
+            raise OperationLedgerError("artifact publication logical time exceeds journal range")
+        return self._logical_time
+
+    def _save_checkpoint(self) -> None:
+        checkpoint = self.journal.checkpoint()
+        encoded = canonical_json(checkpoint.to_dict())
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".artifact-effects-checkpoint-",
+            dir=self.root,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.checkpoint_path)
+            self._fsync_directory(self.root)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        try:
+            descriptor = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _validate_operation_id(operation_id: str) -> None:
+        if (
+            type(operation_id) is not str
+            or not operation_id
+            or len(operation_id) > 1024
+            or "\\x00" in operation_id
+        ):
+            raise OperationLedgerError("operation_id must be a bounded non-empty string")
+
+    @staticmethod
+    def _intent_artifact(intent_payload: Any) -> ArtifactRef:
+        if not isinstance(intent_payload, Mapping) or set(intent_payload) != {"artifact"}:
+            raise OperationLedgerError(
+                "artifact publication intent must contain exactly one artifact reference"
+            )
+        try:
+            return ArtifactRef.from_dict(intent_payload["artifact"])
+        except (TypeError, ValueError) as exc:
+            raise OperationLedgerError("artifact publication reference is invalid") from exc
+
+    @classmethod
+    def _expected_intent_digest(
+        cls, operation_id: str, intent_payload: Mapping[str, Any]
+    ) -> str:
+        # The accepted intent shape contains only canonical JSON primitives, so
+        # FileVisor's canonical_json is byte-compatible with VL's domain_digest.
+        return digest(
+            "vl.wal-intent.v1",
+            {"intent": dict(intent_payload), "op_id": operation_id},
+        )
+
+    @classmethod
+    def _descriptor(
+        cls, operation_id: str, intent_digest: str, artifact: ArtifactRef
+    ) -> dict[str, Any]:
+        return {
+            "schema": cls._DESCRIPTOR_SCHEMA,
+            "operation_id": operation_id,
+            "intent_digest": intent_digest,
+            "effect_identity": artifact.sha256,
+            "artifact": artifact.to_dict(),
+        }
+
+    @classmethod
+    def _result(cls, artifact: ArtifactRef) -> dict[str, Any]:
+        return {
+            "schema": cls._RESULT_SCHEMA,
+            "effect_identity": artifact.sha256,
+            "artifact": artifact.to_dict(),
+        }
+
+    @classmethod
+    def _receipt_digest(
+        cls, operation_id: str, intent_digest: str, result: Mapping[str, Any]
+    ) -> str:
+        return digest(
+            cls._RECEIPT_DOMAIN,
+            {
+                "operation_id": operation_id,
+                "intent_digest": intent_digest,
+                "effect_identity": result["effect_identity"],
+                "result": dict(result),
+            },
+        )
+
+    def execute_or_replay(
+        self, *, operation_id: str, intent_digest: str, intent_payload: Any
+    ) -> ArtifactPublicationReceipt:
+        """Verify and commit an artifact publication under a stable outer operation ID."""
+        self._validate_operation_id(operation_id)
+        if type(intent_digest) is not str or not _HEX.fullmatch(intent_digest):
+            raise OperationLedgerError("intent_digest must be a SHA-256 identity")
+        artifact = self._intent_artifact(intent_payload)
+        normalized_payload = {"artifact": artifact.to_dict()}
+        expected_digest = self._expected_intent_digest(operation_id, normalized_payload)
+        if intent_digest != expected_digest:
+            raise OperationLedgerError("artifact publication intent digest mismatch")
+
+        # Resolve and verify the object before creating a publication event.
+        self.artifacts.get(artifact)
+        descriptor = self._descriptor(operation_id, intent_digest, artifact)
+        idempotency_key = digest(
+            "filevisor.vl-operation-key.v1",
+            {"operation_id": operation_id},
+        )
+        with self._lock:
+            state = self.ledger.prepare(
+                self._NAMESPACE,
+                idempotency_key,
+                descriptor,
+                logical_time=self._next_logical_time(),
+            )
+            self._save_checkpoint()
+
+            if state.status in ("committed", "published"):
+                result_bytes = self.ledger.read_committed_result(state.operation_id)
+                result = self._decode_result(result_bytes)
+                receipt = ArtifactPublicationReceipt(
+                    operation_id,
+                    intent_digest,
+                    self._receipt_digest(operation_id, intent_digest, result),
+                    result,
+                    False,
+                )
+                if not self.verify_receipt(receipt):
+                    raise OperationLedgerError("recovered artifact publication receipt failed verification")
+                return receipt
+
+            if state.status != "prepared":
+                raise OperationLedgerError("artifact publication has an unknown ledger phase")
+            result = self._result(artifact)
+            self.ledger.commit(
+                state.operation_id,
+                canonical_json(result),
+                logical_time=self._next_logical_time(),
+            )
+            self._save_checkpoint()
+            receipt = ArtifactPublicationReceipt(
+                operation_id,
+                intent_digest,
+                self._receipt_digest(operation_id, intent_digest, result),
+                result,
+                True,
+            )
+            if not self.verify_receipt(receipt):
+                raise OperationLedgerError("new artifact publication receipt failed verification")
+            return receipt
+
+    @classmethod
+    def _decode_result(cls, encoded: bytes) -> dict[str, Any]:
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+            if not isinstance(value, dict) or canonical_json(value) != encoded:
+                raise ValueError("result is not canonical")
+            if set(value) != {"schema", "effect_identity", "artifact"}:
+                raise ValueError("result schema mismatch")
+            if value["schema"] != cls._RESULT_SCHEMA:
+                raise ValueError("unsupported result schema")
+            artifact = ArtifactRef.from_dict(value["artifact"])
+            if value["effect_identity"] != artifact.sha256:
+                raise ValueError("effect identity and artifact digest disagree")
+            return value
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise OperationResultUnavailable("committed artifact publication result is invalid") from exc
+
+    def verify_receipt(self, receipt: Any) -> bool:
+        """Verify a receipt against the recovered operation binding and retained object."""
+        try:
+            operation_id = receipt.operation_id
+            intent_digest = receipt.intent_digest
+            effect_receipt_digest = receipt.effect_receipt_digest
+            result = receipt.result
+            if (
+                type(operation_id) is not str
+                or type(intent_digest) is not str
+                or not _HEX.fullmatch(intent_digest)
+                or type(effect_receipt_digest) is not str
+                or not _HEX.fullmatch(effect_receipt_digest)
+                or type(receipt.executed_now) is not bool
+                or not isinstance(result, Mapping)
+            ):
+                return False
+            self._validate_operation_id(operation_id)
+            internal_id = self._internal_operation_id(operation_id)
+            state = self.ledger._states.get(internal_id)
+            if state is None or state.status not in ("committed", "published"):
+                return False
+            descriptor = state.descriptor
+            if not isinstance(descriptor, Mapping) or set(descriptor) != {
+                "schema", "operation_id", "intent_digest", "effect_identity", "artifact"
+            }:
+                return False
+            if descriptor["schema"] != self._DESCRIPTOR_SCHEMA:
+                return False
+            if descriptor["operation_id"] != operation_id or descriptor["intent_digest"] != intent_digest:
+                return False
+            artifact = ArtifactRef.from_dict(descriptor["artifact"])
+            if descriptor["effect_identity"] != artifact.sha256:
+                return False
+            expected_intent = self._expected_intent_digest(
+                operation_id, {"artifact": artifact.to_dict()}
+            )
+            if expected_intent != intent_digest:
+                return False
+            stored = self._decode_result(self.ledger.read_committed_result(internal_id))
+            if stored != dict(result) or stored != self._result(artifact):
+                return False
+            self.artifacts.get(artifact)
+            return (
+                effect_receipt_digest
+                == self._receipt_digest(operation_id, intent_digest, stored)
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            return False
+
+    def close(self) -> None:
+        with self._lock:
+            self.journal.close()
+
+    def __enter__(self) -> "ArtifactPublicationExecutor":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+
+__all__=["OperationLedgerError","OperationResultUnavailable","OperationState","OperationLedger","operation_identity","ArtifactPublicationReceipt","ArtifactPublicationExecutor"]
