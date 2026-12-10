@@ -92,6 +92,15 @@ A retry must distinguish at least three cases:
 
 Pure deterministic operations can be recomputed, but a verified committed result should normally be replayed. External side effects require an effect owner with a durable idempotency/commit contract. A FileVisor journal alone cannot make an arbitrary remote write exactly-once.
 
+FileVisor now includes an ArtifactPublicationExecutor over its existing
+content-addressed artifact store and receipt-chained operation journal. It
+durably binds an outer operation identity to an already-retained immutable
+artifact and can replay that publication receipt after process recovery.
+This is an effect-owner contract for content-addressed artifact publication
+only; it does not provide exactly-once semantics for arbitrary file writes
+or downstream remote effects. See
+[Durable Artifact Publication Executor](DURABLE_ARTIFACT_PUBLICATION_EXECUTOR.md).
+
 Transport duplicate detection and semantic operation replay are separate ledgers. A frame can be new to a restarted consumer while representing an operation already committed by the producer. Do not conflate transport sequence numbers, operation identities, and source revisions.
 
 ## 5. Checkpoints are consistent cuts, not memory dumps
