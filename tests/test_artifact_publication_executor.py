@@ -311,7 +311,13 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
             ("after_checkpoint", 83, False),
         )
         operation_id = "pipeline:process-recovery"
-        payload, intent_digest = _intent(operation_id, self.artifact.to_dict())
+        payload, intent_digest = _intent(
+            operation_id,
+            self.artifact.to_dict(),
+            source_fp="ground.before.v1",
+            target_fp="ground.after.v1",
+            input_digest="a" * 64,
+        )
         result = {
             "schema": ArtifactPublicationExecutor._RESULT_SCHEMA,
             "effect_identity": self.artifact.sha256,
