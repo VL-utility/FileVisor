@@ -20,8 +20,12 @@ from filevisor.contracts import canonical_json, digest
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _intent(operation_id: str, artifact_ref: dict[str, object]) -> tuple[dict[str, object], str]:
-    payload: dict[str, object] = {"artifact": artifact_ref}
+def _intent(
+    operation_id: str,
+    artifact_ref: dict[str, object],
+    **context: object,
+) -> tuple[dict[str, object], str]:
+    payload: dict[str, object] = {"artifact": artifact_ref, **context}
     value = digest(
         "vl.wal-intent.v1",
         {"intent": payload, "op_id": operation_id},
@@ -42,7 +46,12 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
         store = ArtifactStore(Path({str(store_root)!r}))
         artifact = store.put(bytes.fromhex({b"immutable remote-backed object".hex()!r}))
         operation_id = {operation_id!r}
-        payload = {{"artifact": artifact.to_dict()}}
+        payload = {{
+            "artifact": artifact.to_dict(),
+            "source_fp": "ground.before.v1",
+            "target_fp": "ground.after.v1",
+            "input_digest": "a" * 64,
+        }}
         intent_digest = digest(
             "vl.wal-intent.v1",
             {{"intent": payload, "op_id": operation_id}},
@@ -96,7 +105,13 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
 
     def _execute(self, executor, operation_id: str, artifact_ref=None):
         ref = self.artifact if artifact_ref is None else artifact_ref
-        payload, intent_digest = _intent(operation_id, ref.to_dict())
+        payload, intent_digest = _intent(
+            operation_id,
+            ref.to_dict(),
+            source_fp="ground.before.v1",
+            target_fp="ground.after.v1",
+            input_digest="a" * 64,
+        )
         receipt = executor.execute_or_replay(
             operation_id=operation_id,
             intent_digest=intent_digest,
@@ -135,8 +150,18 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
 
     def test_outer_operation_identity_is_distinct_from_content_effect_identity(self) -> None:
         executor = ArtifactPublicationExecutor(self.executor_root, self.store)
-        first, _, _ = self._execute(executor, "pipeline:A:stage:publish")
-        second, _, _ = self._execute(executor, "pipeline:B:stage:publish")
+        first, _, _ = self._execute(
+            executor,
+            "pipeline:A:stage:publish",
+            source_fp="ground.before.A",
+            target_fp="ground.after.A",
+        )
+        second, _, _ = self._execute(
+            executor,
+            "pipeline:B:stage:publish",
+            source_fp="ground.before.B",
+            target_fp="ground.after.B",
+        )
 
         self.assertNotEqual(first.operation_id, second.operation_id)
         self.assertEqual(first.result["effect_identity"], second.result["effect_identity"])
@@ -178,11 +203,33 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
         self.assertFalse(executor.verify_receipt(receipt))
         executor.close()
 
-    def test_intent_digest_matches_the_shared_vl_domain_for_the_accepted_shape(self) -> None:
+    def test_same_outer_identity_cannot_be_rebound_to_another_ground_context(self) -> None:
+        executor = ArtifactPublicationExecutor(self.executor_root, self.store)
+        self._execute(
+            executor,
+            "pipeline:ground-bound-operation",
+            source_fp="ground.source.A",
+            target_fp="ground.target.A",
+        )
+        with self.assertRaises(OperationLedgerError):
+            self._execute(
+                executor,
+                "pipeline:ground-bound-operation",
+                source_fp="ground.source.B",
+                target_fp="ground.target.B",
+            )
+        executor.close()
+
+    def test_intent_digest_matches_the_shared_vl_domain_for_stage_context(self) -> None:
         operation_id = "pipeline:shared-domain"
-        payload = {"artifact": self.artifact.to_dict()}
+        payload = {
+            "artifact": self.artifact.to_dict(),
+            "source_fp": "ground.source.v1",
+            "target_fp": "ground.target.v1",
+            "input_digest": "b" * 64,
+        }
         expected = hashlib.sha256(
-            b"vl.wal-intent.v1\x00"
+            b"vl.wal-intent.v1\\x00"
             + canonical_json({"intent": payload, "op_id": operation_id})
         ).hexdigest()
         self.assertEqual(
@@ -190,9 +237,46 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
             expected,
         )
         executor = ArtifactPublicationExecutor(self.executor_root, self.store)
-        receipt, _, _ = self._execute(executor, operation_id)
+        receipt = executor.execute_or_replay(
+            operation_id=operation_id,
+            intent_digest=expected,
+            intent_payload=payload,
+        )
         self.assertTrue(executor.verify_receipt(receipt))
         executor.close()
+
+    def test_vl_canonical_normalization_is_used_for_complex_context(self) -> None:
+        operation_id = "pipeline:canonical-stage-context"
+        payload = {
+            "artifact": self.artifact.to_dict(),
+            "coordinates": (1, -0.0, [2, 3.5]),
+        }
+        normalized = {
+            "artifact": self.artifact.to_dict(),
+            "coordinates": [1, 0.0, [2, 3.5]],
+        }
+        expected = hashlib.sha256(
+            b"vl.wal-intent.v1\\x00"
+            + canonical_json({"intent": normalized, "op_id": operation_id})
+        ).hexdigest()
+        self.assertEqual(
+            ArtifactPublicationExecutor._expected_intent_digest(
+                operation_id, payload
+            ),
+            expected,
+        )
+
+    def test_intent_normalizer_rejects_non_string_keys_and_non_finite_numbers(self) -> None:
+        with self.assertRaises(OperationLedgerError):
+            ArtifactPublicationExecutor._expected_intent_digest(
+                "pipeline:bad-keys",
+                {"artifact": self.artifact.to_dict(), "bad": {1: "key"}},
+            )
+        with self.assertRaises(OperationLedgerError):
+            ArtifactPublicationExecutor._expected_intent_digest(
+                "pipeline:bad-number",
+                {"artifact": self.artifact.to_dict(), "bad": float("nan")},
+            )
 
     def test_operation_identity_rejects_embedded_nul(self) -> None:
         executor = ArtifactPublicationExecutor(self.executor_root, self.store)
