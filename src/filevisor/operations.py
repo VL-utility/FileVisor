@@ -228,7 +228,7 @@ class ArtifactPublicationExecutor:
                 self.index_path.stat().st_size,
                 0,
                 0,
-                b"\\x00" * 32,
+                b"\x00" * 32,
             )
             self.journal = JournalWriter.resume(
                 self.data_path, self.index_path, checkpoint
