@@ -7,6 +7,7 @@ republished without re-entering the interpreter that produced it.
 from __future__ import annotations
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -325,31 +326,77 @@ class ArtifactPublicationExecutor:
         ):
             raise OperationLedgerError("operation_id must be a bounded non-empty string")
 
-    @staticmethod
-    def _intent_artifact(intent_payload: Any) -> ArtifactRef:
-        if not isinstance(intent_payload, Mapping) or set(intent_payload) != {"artifact"}:
+    @classmethod
+    def _canonical_intent_value(cls, value: Any, depth: int = 0) -> Any:
+        """Match VL's canonical JSON value domain for cross-repository digests."""
+        if depth > 32:
+            raise OperationLedgerError("artifact publication intent exceeds canonical JSON nesting depth")
+        if value is None or type(value) in (bool, int):
+            return value
+        if type(value) is float:
+            if not math.isfinite(value):
+                raise OperationLedgerError("artifact publication intent contains a non-finite number")
+            return 0.0 if value == 0.0 else value
+        if type(value) is str:
+            try:
+                value.encode("utf-8", errors="strict")
+            except UnicodeError as exc:
+                raise OperationLedgerError("artifact publication intent contains invalid UTF-8") from exc
+            return value
+        if isinstance(value, (list, tuple)):
+            return [cls._canonical_intent_value(item, depth + 1) for item in value]
+        if isinstance(value, Mapping):
+            normalized: dict[str, Any] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise OperationLedgerError("artifact publication intent object keys must be strings")
+                try:
+                    key.encode("utf-8", errors="strict")
+                except UnicodeError as exc:
+                    raise OperationLedgerError("artifact publication intent key contains invalid UTF-8") from exc
+                normalized[key] = cls._canonical_intent_value(item, depth + 1)
+            return normalized
+        raise OperationLedgerError(
+            f"artifact publication intent contains unsupported type {type(value).__name__}"
+        )
+
+    @classmethod
+    def _normalize_intent_payload(
+        cls, intent_payload: Any
+    ) -> tuple[ArtifactRef, dict[str, Any]]:
+        if not isinstance(intent_payload, Mapping) or "artifact" not in intent_payload:
             raise OperationLedgerError(
-                "artifact publication intent must contain exactly one artifact reference"
+                "artifact publication intent must contain an artifact reference"
             )
+        normalized = cls._canonical_intent_value(intent_payload)
+        if not isinstance(normalized, dict):
+            raise OperationLedgerError("artifact publication intent must be an object")
         try:
-            return ArtifactRef.from_dict(intent_payload["artifact"])
-        except (TypeError, ValueError) as exc:
+            artifact = ArtifactRef.from_dict(normalized["artifact"])
+        except (ArtifactStoreError, TypeError, ValueError) as exc:
             raise OperationLedgerError("artifact publication reference is invalid") from exc
+        # Reconstruct the reference through the public schema to ensure the
+        # committed descriptor contains no caller-specific Mapping subclass.
+        normalized["artifact"] = artifact.to_dict()
+        return artifact, normalized
 
     @classmethod
     def _expected_intent_digest(
         cls, operation_id: str, intent_payload: Mapping[str, Any]
     ) -> str:
-        # The accepted intent shape contains only canonical JSON primitives, so
-        # FileVisor's canonical_json is byte-compatible with VL's domain_digest.
+        normalized = cls._canonical_intent_value(intent_payload)
         return digest(
             "vl.wal-intent.v1",
-            {"intent": dict(intent_payload), "op_id": operation_id},
+            {"intent": normalized, "op_id": operation_id},
         )
 
     @classmethod
     def _descriptor(
-        cls, operation_id: str, intent_digest: str, artifact: ArtifactRef
+        cls,
+        operation_id: str,
+        intent_digest: str,
+        artifact: ArtifactRef,
+        intent_payload: Mapping[str, Any],
     ) -> dict[str, Any]:
         return {
             "schema": cls._DESCRIPTOR_SCHEMA,
@@ -357,6 +404,7 @@ class ArtifactPublicationExecutor:
             "intent_digest": intent_digest,
             "effect_identity": artifact.sha256,
             "artifact": artifact.to_dict(),
+            "intent_payload": dict(intent_payload),
         }
 
     @classmethod
@@ -388,15 +436,16 @@ class ArtifactPublicationExecutor:
         self._validate_operation_id(operation_id)
         if type(intent_digest) is not str or not _HEX.fullmatch(intent_digest):
             raise OperationLedgerError("intent_digest must be a SHA-256 identity")
-        artifact = self._intent_artifact(intent_payload)
-        normalized_payload = {"artifact": artifact.to_dict()}
+        artifact, normalized_payload = self._normalize_intent_payload(intent_payload)
         expected_digest = self._expected_intent_digest(operation_id, normalized_payload)
         if intent_digest != expected_digest:
             raise OperationLedgerError("artifact publication intent digest mismatch")
 
         # Resolve and verify the object before creating a publication event.
         self.artifacts.get(artifact)
-        descriptor = self._descriptor(operation_id, intent_digest, artifact)
+        descriptor = self._descriptor(
+            operation_id, intent_digest, artifact, normalized_payload
+        )
         idempotency_key = digest(
             "filevisor.vl-operation-key.v1",
             {"operation_id": operation_id},
@@ -502,18 +551,23 @@ class ArtifactPublicationExecutor:
                 return False
             descriptor = state.descriptor
             if not isinstance(descriptor, Mapping) or set(descriptor) != {
-                "schema", "operation_id", "intent_digest", "effect_identity", "artifact"
+                "schema", "operation_id", "intent_digest", "effect_identity",
+                "artifact", "intent_payload",
             }:
                 return False
             if descriptor["schema"] != self._DESCRIPTOR_SCHEMA:
                 return False
             if descriptor["operation_id"] != operation_id or descriptor["intent_digest"] != intent_digest:
                 return False
-            artifact = ArtifactRef.from_dict(descriptor["artifact"])
+            artifact, normalized_payload = self._normalize_intent_payload(
+                descriptor["intent_payload"]
+            )
+            if descriptor["artifact"] != artifact.to_dict():
+                return False
             if descriptor["effect_identity"] != artifact.sha256:
                 return False
             expected_intent = self._expected_intent_digest(
-                operation_id, {"artifact": artifact.to_dict()}
+                operation_id, normalized_payload
             )
             if expected_intent != intent_digest:
                 return False
