@@ -339,10 +339,13 @@ class JournalReader:
                 data.seek(RECORD.size + len(encoded), os.SEEK_CUR)
                 count += 1
         actual = []
-        with self._index:
-            self._index.seek(HEADER.size)
+        # Verification must not close the reader-owned index handle: callers
+        # commonly verify a prefix, recover semantic state, and then replay
+        # from the same reader. Use a scoped independent cursor instead.
+        with self.index_path.open("rb") as index:
+            index.seek(HEADER.size)
             while True:
-                raw = self._index.read(INDEX_ENTRY.size)
+                raw = index.read(INDEX_ENTRY.size)
                 if not raw:
                     break
                 if len(raw) != INDEX_ENTRY.size:

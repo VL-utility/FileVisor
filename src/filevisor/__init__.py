@@ -15,7 +15,8 @@ from .artifacts import (
 from .sessions import SessionCheckpointError, SessionCheckpoint, SessionCheckpointStore
 from .operations import (
     OperationLedgerError, OperationResultUnavailable, OperationState,
-    OperationLedger, operation_identity,
+    OperationLedger, operation_identity, ArtifactPublicationReceipt,
+    ArtifactPublicationExecutor,
 )
 from .server import LocalPDFRangeServer
 
@@ -29,4 +30,5 @@ __all__ = [
     "ObservationRecord","ObservationLedger","ObservationReuseError","iter_observation_records",
     "SessionCheckpointError","SessionCheckpoint","SessionCheckpointStore","OperationLedgerError",
     "OperationResultUnavailable","OperationState","OperationLedger","operation_identity",
+    "ArtifactPublicationReceipt","ArtifactPublicationExecutor",
 ]
