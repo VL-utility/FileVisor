@@ -138,4 +138,27 @@ The fault cases verify the recovered receipt, operation state and object-store b
 
 ## Integration
 
-The adapter can be passed as the `effect_executor` of a Virtual Layer `ContinuityStageSpec`. Use an `effect_intent_builder` to form the exact artifact-reference intent from the pipeline's current input and ground transition. The Virtual Layer owns the outer operation lifecycle; FileVisor owns the artifact publication and its receipt. No cross-package import is required.
+The adapter can be passed as the `effect_executor` of a Virtual Layer
+`ContinuityStageSpec`. The builder can preserve the pipeline's exact source
+and target ground fingerprints and an input commitment:
+
+```python
+stage = ContinuityStageSpec(
+    stage_id="retain-observed-artifact",
+    target_ground_fingerprint=target_ground,
+    effect_executor=ArtifactPublicationExecutor(journal_root, artifact_store),
+    effect_intent_builder=lambda current, source, target: {
+        "artifact": current["artifact"],
+        "source_fp": source,
+        "target_fp": target,
+        "input_digest": current["input_digest"],
+    },
+)
+```
+
+The outer operation ID, full builder payload and resource effect identity are
+then bound independently: the outer WAL protects the pipeline retry identity,
+while the FileVisor executor protects the content-addressed artifact
+publication. The Virtual Layer owns the outer operation lifecycle; FileVisor
+owns the artifact publication and its receipt. No cross-package import is
+required.
