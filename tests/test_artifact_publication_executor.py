@@ -103,14 +103,18 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
         self.object_bytes = b"immutable remote-backed object"
         self.artifact = self.store.put(self.object_bytes)
 
-    def _execute(self, executor, operation_id: str, artifact_ref=None):
+    def _execute(self, executor, operation_id: str, artifact_ref=None, **context):
         ref = self.artifact if artifact_ref is None else artifact_ref
+        stage_context = {
+            "source_fp": "ground.before.v1",
+            "target_fp": "ground.after.v1",
+            "input_digest": "a" * 64,
+        }
+        stage_context.update(context)
         payload, intent_digest = _intent(
             operation_id,
             ref.to_dict(),
-            source_fp="ground.before.v1",
-            target_fp="ground.after.v1",
-            input_digest="a" * 64,
+            **stage_context,
         )
         receipt = executor.execute_or_replay(
             operation_id=operation_id,
@@ -265,6 +269,14 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
             ),
             expected,
         )
+        executor = ArtifactPublicationExecutor(self.executor_root, self.store)
+        receipt = executor.execute_or_replay(
+            operation_id=operation_id,
+            intent_digest=expected,
+            intent_payload=payload,
+        )
+        self.assertTrue(executor.verify_receipt(receipt))
+        executor.close()
 
     def test_intent_normalizer_rejects_non_string_keys_and_non_finite_numbers(self) -> None:
         with self.assertRaises(OperationLedgerError):
