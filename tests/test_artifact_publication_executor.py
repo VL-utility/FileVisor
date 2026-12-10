@@ -59,7 +59,7 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
         executor = ArtifactPublicationExecutor(root, store)
         original_append = executor.journal.append
         original_save_checkpoint = executor._save_checkpoint
-        checkpoint_saves = 0
+        checkpoint_saves = [0]
 
         def interrupted_append(logical_time, event):
             if event.get("kind") == "operation.committed":
@@ -72,10 +72,9 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
             return original_append(logical_time, event)
 
         def interrupted_checkpoint():
-            nonlocal checkpoint_saves
-            checkpoint_saves += 1
+            checkpoint_saves[0] += 1
             original_save_checkpoint()
-            if {mode!r} == "after_commit_checkpoint" and checkpoint_saves == 2:
+            if {mode!r} == "after_commit_checkpoint" and checkpoint_saves[0] == 2:
                 os._exit(84)
 
         executor.journal.append = interrupted_append
