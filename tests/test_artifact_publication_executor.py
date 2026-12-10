@@ -232,7 +232,7 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
             "input_digest": "b" * 64,
         }
         expected = hashlib.sha256(
-            b"vl.wal-intent.v1\\x00"
+            b"vl.wal-intent.v1\x00"
             + canonical_json({"intent": payload, "op_id": operation_id})
         ).hexdigest()
         self.assertEqual(
@@ -259,7 +259,7 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
             "coordinates": [1, 0.0, [2, 3.5]],
         }
         expected = hashlib.sha256(
-            b"vl.wal-intent.v1\\x00"
+            b"vl.wal-intent.v1\x00"
             + canonical_json({"intent": normalized, "op_id": operation_id})
         ).hexdigest()
         self.assertEqual(
