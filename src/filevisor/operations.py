@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping
-from .artifacts import ArtifactRef, ArtifactStore
+from .artifacts import ArtifactRef, ArtifactStore, ArtifactStoreError
 from .contracts import canonical_json, digest
 from .journal import JournalCheckpoint, JournalReader, JournalWriter
 
@@ -297,7 +297,7 @@ class ArtifactPublicationExecutor:
             type(operation_id) is not str
             or not operation_id
             or len(operation_id) > 1024
-            or "\\x00" in operation_id
+            or "\x00" in operation_id
         ):
             raise OperationLedgerError("operation_id must be a bounded non-empty string")
 
@@ -434,7 +434,7 @@ class ArtifactPublicationExecutor:
             if value["effect_identity"] != artifact.sha256:
                 raise ValueError("effect identity and artifact digest disagree")
             return value
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        except (ArtifactStoreError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
             raise OperationResultUnavailable("committed artifact publication result is invalid") from exc
 
     def verify_receipt(self, receipt: Any) -> bool:
@@ -484,7 +484,7 @@ class ArtifactPublicationExecutor:
                 effect_receipt_digest
                 == self._receipt_digest(operation_id, intent_digest, stored)
             )
-        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        except (ArtifactStoreError, AttributeError, KeyError, TypeError, ValueError, OSError):
             return False
 
     def close(self) -> None:
