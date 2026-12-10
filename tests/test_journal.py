@@ -37,6 +37,24 @@ class JournalTests(unittest.TestCase):
         self.assertEqual([frame.logical_time for frame in seen], [10, 10])
         self.assertEqual(restored.digest, checkpoint.digest)
 
+    def test_reader_can_verify_repeatedly_then_replay(self):
+        with JournalWriter(self.data, self.index, stride=2) as writer:
+            writer.append(1, {"kind": "one"})
+            writer.append(2, {"kind": "two"})
+            writer.append(3, {"kind": "three"})
+
+        seen = []
+        with JournalReader(self.data, self.index) as reader:
+            self.assertEqual(reader.verify(), 3)
+            self.assertEqual(reader.verify(), 3)
+            self.assertEqual(reader.replay(seen.append), 3)
+            self.assertEqual(reader.verify(), 3)
+
+        self.assertEqual(
+            [frame.payload["kind"] for frame in seen],
+            ["one", "two", "three"],
+        )
+
     def test_resume_discards_uncommitted_suffix_and_continues_chain(self):
         with JournalWriter(self.data, self.index, stride=2) as writer:
             writer.append(1, {"kind": "observed", "range": [0, 8]})
