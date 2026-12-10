@@ -110,6 +110,9 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
         self.assertIsInstance(first, ArtifactPublicationReceipt)
         self.assertTrue(first.executed_now)
         self.assertTrue(executor.verify_receipt(first))
+        internal_id = executor._internal_operation_id(first.operation_id)
+        self.assertEqual(executor.ledger._states[internal_id].status, "published")
+        self.assertEqual(executor.ledger.pending_publications(), ())
         self.assertEqual(first.result["effect_identity"], self.artifact.sha256)
         self.assertEqual(self.store.get(self.artifact), self.object_bytes)
         bytes_after_first = self.store.used_bytes
@@ -163,6 +166,16 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
                 intent_payload=payload,
             )
         self.assertEqual(executor.ledger._states, {})
+        executor.close()
+
+
+
+    def test_receipt_verification_requires_the_retained_artifact(self) -> None:
+        executor = ArtifactPublicationExecutor(self.executor_root, self.store)
+        receipt, _, _ = self._execute(executor, "pipeline:artifact-integrity")
+        self.assertTrue(executor.verify_receipt(receipt))
+        self.store._path_for(self.artifact.sha256).unlink()
+        self.assertFalse(executor.verify_receipt(receipt))
         executor.close()
 
     def test_intent_digest_matches_the_shared_vl_domain_for_the_accepted_shape(self) -> None:
