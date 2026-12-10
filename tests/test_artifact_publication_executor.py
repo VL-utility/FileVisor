@@ -49,6 +49,8 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
         )
         executor = ArtifactPublicationExecutor(root, store)
         original_append = executor.journal.append
+        original_save_checkpoint = executor._save_checkpoint
+        checkpoint_saves = 0
 
         def interrupted_append(logical_time, event):
             if event.get("kind") == "operation.committed":
@@ -60,7 +62,15 @@ def _crash_worker(root: Path, store_root: Path, operation_id: str, mode: str) ->
                 return result
             return original_append(logical_time, event)
 
+        def interrupted_checkpoint():
+            nonlocal checkpoint_saves
+            checkpoint_saves += 1
+            original_save_checkpoint()
+            if {mode!r} == "after_commit_checkpoint" and checkpoint_saves == 2:
+                os._exit(84)
+
         executor.journal.append = interrupted_append
+        executor._save_checkpoint = interrupted_checkpoint
         executor.execute_or_replay(
             operation_id=operation_id,
             intent_digest=intent_digest,
@@ -178,10 +188,29 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
         self.assertEqual(executor.ledger._states, {})
         executor.close()
 
+
+
+    def test_initial_empty_journal_pair_recovers_if_checkpoint_creation_was_interrupted(self) -> None:
+        from filevisor.journal import JournalWriter
+
+        self.executor_root.mkdir(parents=True, exist_ok=True)
+        writer = JournalWriter(
+            self.executor_root / "artifact-effects.fvjr",
+            self.executor_root / "artifact-effects.fvji",
+        )
+        writer.close()
+
+        executor = ArtifactPublicationExecutor(self.executor_root, self.store)
+        receipt, _, _ = self._execute(executor, "pipeline:bootstrap-recovery")
+        self.assertTrue(receipt.executed_now)
+        self.assertTrue(executor.verify_receipt(receipt))
+        executor.close()
+
     def test_crash_recovery_at_commit_and_checkpoint_boundaries(self) -> None:
         cases = (
             ("before_commit_event", 81, True),
             ("after_commit_event", 82, True),
+            ("after_commit_checkpoint", 84, False),
             ("after_checkpoint", 83, False),
         )
         operation_id = "pipeline:process-recovery"
@@ -226,6 +255,12 @@ class ArtifactPublicationExecutorTests(unittest.TestCase):
                 self.assertEqual(recovered.executed_now, executed_on_recovery)
                 self.assertEqual(recovered.result, result)
                 self.assertTrue(recovered_executor.verify_receipt(recovered))
+                internal_id = recovered_executor._internal_operation_id(operation_id)
+                self.assertEqual(
+                    recovered_executor.ledger._states[internal_id].status,
+                    "published",
+                )
+                self.assertEqual(recovered_executor.ledger.pending_publications(), ())
                 self.assertEqual(self.store.used_bytes, expected_object_bytes)
                 self.assertEqual(self.store.get(self.artifact), self.object_bytes)
                 recovered_executor.close()
