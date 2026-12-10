@@ -39,24 +39,46 @@ The effect owner does not need to import the Virtual Layer package.
 
 ## Accepted intent and identity separation
 
-The accepted intent shape is deliberately exact:
+The intent must contain an exact artifact reference under the `artifact` key.
+It may also contain canonical JSON context such as source-ground and
+target-ground fingerprints or an input commitment:
 
 ```json
-{"artifact":{"schema":"filevisor.artifact-ref.v1","sha256":"...","byte_count":123}}
+{
+  "artifact": {
+    "schema": "filevisor.artifact-ref.v1",
+    "sha256": "...",
+    "byte_count": 123
+  },
+  "source_fp": "ground.before.v1",
+  "target_fp": "ground.after.v1",
+  "input_digest": "..."
+}
 ```
 
-The executor independently recomputes the shared `vl.wal-intent.v1` digest over:
+All additional fields are retained in the operation descriptor and included
+in the intent digest. The canonicalizer accepts JSON-compatible values with
+exact string object keys, finite numbers, strict UTF-8, bounded nesting,
+tuple/list normalization, and negative-zero normalization matching the
+Virtual Layer's intent domain. Unsupported values are refused before the
+operation journal is changed.
+
+The executor independently recomputes the shared `vl.wal-intent.v1` digest
+over the complete normalized payload and outer operation ID:
 
 ```text
 SHA256(
   UTF8("vl.wal-intent.v1") || 0x00 ||
-  canonicalJSON({"intent": intent_payload, "op_id": operation_id})
+  canonicalJSON({"intent": normalized_payload, "op_id": operation_id})
 )
 ```
 
-For this narrow plain-JSON shape, FileVisor's canonical JSON implementation produces the same bytes as the Virtual Layer's canonical digest implementation.
-
-The outer operation ID answers which request is being retried. The semantic effect identity is the artifact's content address. Two distinct caller operations may therefore publish the same immutable artifact without creating a second object or changing its bytes. Reusing the same caller operation ID with another artifact descriptor is refused.
+The outer operation ID answers which pipeline request is being retried. The
+semantic effect identity is the artifact's content address. Two distinct
+caller operations may therefore publish the same immutable artifact without
+creating a second object or changing its bytes. Reusing the same caller
+operation ID with a different artifact, source ground, target ground, or input
+commitment is refused.
 
 ## Durable transition and recovery
 
